@@ -1,0 +1,533 @@
+'use strict';
+const path = require('path');
+const crypto = require('crypto');
+const http = require('http');
+const express = require('express');
+const { Server } = require('socket.io');
+
+// ===== 설정 =====
+const PORT = process.env.PORT || 3000;
+const MIN_P = 2, MAX_P = 25;
+const BOARD_CX = 320, BOARD_CY = 240, BR = 294;
+const RING = BR * 0.7;
+const BASE_R = 21;
+const MAX_POWER = 150, STOP_V = 0.05;
+const FRAME_EVERY = 6;          // 6틱(약 10Hz)마다 위치 전송
+const SKILL_CD = 3;             // 3턴에 1번
+const AI_MIN = 1000, AI_MAX = 1800;
+// 공기파(저격형): 사거리, 부채꼴 반각(라디안), 기본 밀어내는 속도
+const BULLET_SPEED = 14, BULLET_LIFE = 90, BULLET_R = 5, BULLET_PUSH = 16;
+
+const TRAITS = {
+  tank:   { name: '탱커형', mass: 2.5, size: 1.15, bounce: 0.3, friction: 0.98,  ab: 'tank' },
+  sniper: { name: '저격형', mass: 1.0, size: 0.9,  bounce: 0.8, friction: 0.985, ab: 'sniper' },
+  zombie: { name: '좀비형', mass: 1.0, size: 1.0,  bounce: 0.7, friction: 0.985, ab: 'zombie' },
+  jumper: { name: '점프형', mass: 0.9, size: 0.95, bounce: 0.8, friction: 0.985, ab: 'jump' },
+  random: { name: '랜덤형', mass: 1.0, size: 1.0,  bounce: 0.8, friction: 0.985, ab: null },
+};
+const TRAIT_KEYS = Object.keys(TRAITS);
+const REAL_KEYS = ['tank', 'sniper', 'zombie', 'jumper'];
+const tOf = (k) => TRAITS[k] || TRAITS.random;
+
+// ===== 유틸 =====
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const dist = (p, x, y) => Math.hypot(p.x - x, p.y - y);
+const newToken = () => crypto.randomBytes(12).toString('hex');
+const r1 = (v) => Math.round(v * 10) / 10;
+const reply = (ack, data) => { if (typeof ack === 'function') ack(data); };
+const clean = (s) => String(s || '').trim().slice(0, 10) || '플레이어';
+const seatOf = (i, n) => {
+  const a = -Math.PI / 2 + (2 * Math.PI * i) / n;
+  return { x: BOARD_CX + Math.cos(a) * RING, y: BOARD_CY + Math.sin(a) * RING };
+};
+
+const app = express();
+app.use(express.static(__dirname));   // index.html을 루트에 둔 구조
+const httpServer = http.createServer(app);
+const io = new Server(httpServer);
+const rooms = new Map();
+
+function makeCode() {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code;
+  do { code = Array.from({ length: 4 }, () => pick(chars)).join(''); } while (rooms.has(code));
+  return code;
+}
+
+// ===== 방 / 플레이어 =====
+function createRoom() {
+  const code = makeCode();
+  const room = {
+    code, phase: 'lobby', players: [], pieces: [],
+    turn: 0, moving: false, shooter: -1, fallen: [], elimSeq: 0, ticks: 0,
+    physTimer: null, aiTimer: null, pauseTimer: null, hostToken: null,
+  };
+  rooms.set(code, room);
+  return room;
+}
+
+function addPlayer(room, o) {
+  const p = {
+    token: newToken(), name: o.name, sid: o.sid || null, ai: !!o.ai,
+    tr: TRAITS[o.tr] ? o.tr : pick(TRAIT_KEYS), s: 0, out: 0, cd: 0, jr: false,
+  };
+  room.players.push(p);
+  return p;
+}
+
+function ensureHost(room) {
+  const cur = room.players.find(p => p.token === room.hostToken && !p.ai && p.sid);
+  if (cur) return;
+  const next = room.players.find(p => !p.ai && p.sid);
+  room.hostToken = next ? next.token : null;
+}
+
+function destroyRoom(room) {
+  clearInterval(room.physTimer);
+  clearTimeout(room.aiTimer);
+  clearTimeout(room.pauseTimer);
+  rooms.delete(room.code);
+}
+
+function attachPhysics(room) {
+  room.pieces.forEach(q => {
+    const t = tOf(room.players[q.owner].tr);
+    q.mass = t.mass; q.bounce = t.bounce; q.friction = t.friction;
+    q.r = BASE_R * t.size; q.ab = t.ab || null;
+  });
+}
+
+function setupPieces(room) {
+  const n = room.players.length;
+  room.pieces = room.players.map((_, i) => {
+    const s = seatOf(i, n);
+    return { owner: i, x: s.x, y: s.y, vx: 0, vy: 0, alive: true, airborne: false, revived: false };
+  });
+  attachPhysics(room);
+}
+
+// ===== 상태 전송 =====
+function rosterOf(room) {
+  return room.players.map(p => ({ n: p.name, ai: p.ai, tr: p.tr, s: p.s, o: p.out, cd: p.cd, jr: p.jr }));
+}
+function framePayload(room) {
+  return room.pieces.map(q => [r1(q.x), r1(q.y), q.alive ? 1 : 0, q.airborne ? 1 : 0]);
+}
+function stateFor(room, you) {
+  return {
+    code: room.code, ph: room.phase, t: room.turn, mv: room.moving, you,
+    host: room.players.findIndex(p => p.token === room.hostToken),
+    pl: rosterOf(room), p: framePayload(room),
+    rv: room.rv && room.rv.length ? { id: room.rvId, list: room.rv.filter(x => x.i === you) } : null,
+  };
+}
+function broadcast(room) {
+  room.players.forEach((p, i) => {
+    if (p.sid) io.to(p.sid).emit('state', stateFor(room, i));
+  });
+}
+
+// ===== 게임 진행 =====
+function startGame(room) {
+  room.rvId = (room.rvId || 0) + 1;
+  room.rv = [];
+  room.players.forEach((p, idx) => {
+    if (p.sel === undefined) p.sel = p.tr;
+    if (p.sel === 'random') { p.tr = pick(REAL_KEYS); room.rv.push({ i: idx, n: p.name, t: p.tr }); }
+    else p.tr = p.sel;
+    p.s = 0; p.out = 0; p.cd = 0; p.jr = false;
+  });
+  room.elimSeq = 0;
+  room.phase = 'playing';
+  room.turn = Math.floor(Math.random() * room.players.length);
+  room.moving = false;
+  room.shooter = -1;
+  setupPieces(room);
+  broadcast(room);
+  scheduleAI(room);
+}
+
+function advanceTurn(room) {
+  const n = room.players.length;
+  let guard = 0;
+  do { room.turn = (room.turn + 1) % n; guard++; } while (!room.pieces[room.turn].alive && guard <= n);
+}
+
+// snipe: 저격(힘 40% 고정)
+function startShot(room, piece, dx, dy, snipe) {
+  const len0 = Math.hypot(dx, dy);
+  if (!Number.isFinite(len0) || len0 < 1e-6) return;
+  if (!snipe && len0 < 6) return;
+  const ux = dx / len0, uy = dy / len0;
+  const power = snipe ? MAX_POWER * 0.4 : Math.min(len0, MAX_POWER);
+  const speed = snipe ? power * 0.22 : Math.min(45, (power * 0.22) / Math.pow(piece.mass, 0.6));
+  piece.vx = ux * speed;
+  piece.vy = uy * speed;
+  if (snipe) piece.friction = 0.9;
+  // 점프 준비한 상대가 있으면 이번 공격은 그 사람 알 위를 지나감
+  room.players.forEach((pl, i) => {
+    if (pl.jr && i !== piece.owner) {
+      room.pieces.forEach(q => { if (q.owner === i) q.airborne = true; });
+      pl.jr = false;
+    }
+  });
+  room.moving = true;
+  room.shooter = piece.owner;
+  room.fallen = [];
+  room.ticks = 0;
+  broadcast(room);
+  clearInterval(room.physTimer);
+  room.physTimer = setInterval(() => physTick(room), 1000 / 60);
+}
+
+// 공기탄(저격형): 쏜 알은 제자리, 탄환이 조준 방향으로 날아가 처음 맞은 알을 밀어냄
+function startBullet(room, piece, dx, dy) {
+  const len = Math.hypot(dx, dy);
+  if (!Number.isFinite(len) || len < 1e-6) return;
+  const ux = dx / len, uy = dy / len;
+  room.bullet = { x: piece.x, y: piece.y, vx: ux * BULLET_SPEED, vy: uy * BULLET_SPEED, owner: piece.owner, life: BULLET_LIFE };
+  room.moving = true;
+  room.shooter = piece.owner;
+  room.fallen = [];
+  room.ticks = 0;
+  broadcast(room);
+  clearInterval(room.physTimer);
+  room.physTimer = setInterval(() => physTick(room), 1000 / 60);
+}
+
+function stepBullet(room) {
+  const b = room.bullet;
+  b.x += b.vx; b.y += b.vy; b.life--;
+  let hit = null;
+  for (const q of room.pieces) {
+    if (!q.alive || q.owner === b.owner || q.airborne) continue;
+    if (Math.hypot(q.x - b.x, q.y - b.y) < q.r + BULLET_R) { hit = q; break; }
+  }
+  if (hit) {
+    const sp = BULLET_PUSH / Math.pow(hit.mass, 0.6);
+    hit.vx += (b.vx / BULLET_SPEED) * sp;
+    hit.vy += (b.vy / BULLET_SPEED) * sp;
+    io.to(room.code).emit('hit', { x: hit.x, y: hit.y });
+    room.bullet = null;
+  } else if (b.life <= 0 || Math.hypot(b.x - BOARD_CX, b.y - BOARD_CY) > BR * 2) {
+    room.bullet = null;
+  }
+  io.to(room.code).emit('bullet', room.bullet ? { x: room.bullet.x, y: room.bullet.y, dx: b.vx, dy: b.vy } : null);
+}
+
+function physTick(room) {
+  if (room.phase !== 'playing') { clearInterval(room.physTimer); room.physTimer = null; return; }
+  if (stepPhysics(room)) {
+    if (room.ticks++ % FRAME_EVERY === 0) io.to(room.code).emit('frame', framePayload(room));
+    return;
+  }
+  clearInterval(room.physTimer);
+  room.physTimer = null;
+  finishTurn(room);
+}
+
+function stepPhysics(room) {
+  if (room.bullet) stepBullet(room);
+  const alive = room.pieces.filter(p => p.alive);
+  let moving = false;
+  alive.forEach(p => {
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= p.friction; p.vy *= p.friction;
+    if (Math.abs(p.vx) > STOP_V || Math.abs(p.vy) > STOP_V) moving = true;
+    else { p.vx = 0; p.vy = 0; }
+  });
+  for (let i = 0; i < alive.length; i++) {
+    for (let j = i + 1; j < alive.length; j++) collide(room, alive[i], alive[j]);
+  }
+  const felled = alive.filter(p => dist(p, BOARD_CX, BOARD_CY) > BR + p.r * 0.2);
+  // 같은 샷에서 함께 떨어지면 쏜 사람의 알을 나중에 떨어진 것으로 처리
+  felled.sort((a, b) => (a.owner === room.shooter) - (b.owner === room.shooter));
+  felled.forEach(p => {
+    // 좀비형: 한 번 부활 (자기 자리로 돌아감)
+    if (p.ab === 'zombie' && !p.revived) {
+      p.revived = true;
+      const s = seatOf(p.owner, room.players.length);
+      p.x = s.x; p.y = s.y; p.vx = 0; p.vy = 0;
+      // 자리가 겹치면 밀어내서 비켜줌
+      for (let k = 0; k < 4; k++) room.pieces.forEach(q => {
+        if (q === p || !q.alive) return;
+        const dd = Math.hypot(p.x - q.x, p.y - q.y) || 0.001, mn = p.r + q.r + 3;
+        if (dd < mn) { p.x += (p.x - q.x) / dd * (mn - dd); p.y += (p.y - q.y) / dd * (mn - dd); }
+      });
+      io.to(room.code).emit('revive', { x: p.x, y: p.y });
+      return;
+    }
+    p.alive = false; p.vx = 0; p.vy = 0;
+    room.fallen.push(p);
+    room.elimSeq++;
+    room.players[p.owner].out = room.elimSeq;
+  });
+  return moving || !!room.bullet;
+}
+
+function collide(room, a, b) {
+  if (a.airborne || b.airborne) return;   // 점프 중인 알은 맞지 않음
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const d = Math.hypot(dx, dy);
+  const min = a.r + b.r;
+  if (d >= min || d === 0) return;
+  const nx = dx / d, ny = dy / d;
+  const invA = 1 / a.mass, invB = 1 / b.mass, inv = invA + invB;
+  const overlap = min - d;
+  a.x -= nx * overlap * (invA / inv); a.y -= ny * overlap * (invA / inv);
+  b.x += nx * overlap * (invB / inv); b.y += ny * overlap * (invB / inv);
+  const vrel = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+  if (vrel <= 0) return;
+  // 쏜 알이 다른 알을 맞히면: 쏜 알은 거의 멈추고 맞은 알이 날아감
+  const shooterHit = (a.owner === room.shooter) !== (b.owner === room.shooter);
+  const tgt = a.owner === room.shooter ? b : a;
+  const e = shooterHit ? 0.1 + 0.45 * tgt.bounce : Math.min(1, (a.bounce + b.bounce) / 2);
+  const j = ((1 + e) * vrel) / inv;
+  a.vx -= j * invA * nx; a.vy -= j * invA * ny;
+  b.vx += j * invB * nx; b.vy += j * invB * ny;
+  if (shooterHit) {
+    const s = a.owner === room.shooter ? a : b;
+    const keep = 0.15 + 0.3 * s.bounce;
+    s.vx *= keep; s.vy *= keep;
+  }
+}
+
+function finishTurn(room) {
+  room.moving = false;
+  const killed = room.fallen.length > 0;
+  if (room.shooter >= 0) {
+    room.fallen.forEach(p => { if (p.owner !== room.shooter) room.players[room.shooter].s++; });
+    const sh = room.players[room.shooter];
+
+  }
+  room.fallen = [];
+  room.players.forEach(pl => { if (pl.cd > 0) pl.cd--; });   // 쿨다운: 모든 사람의 턴이 끝날 때마다 줄어듦
+  room.pieces.forEach(q => { q.airborne = false; });
+  attachPhysics(room);
+  if (room.pieces.filter(p => p.alive).length <= 1) { endGame(room); return; }
+  advanceTurn(room);
+  // 결과를 볼 수 있도록 잠깐 쉬기 (입력 잠금)
+  room.moving = true;
+  broadcast(room);
+  clearTimeout(room.pauseTimer);
+  room.pauseTimer = setTimeout(() => {
+    room.pauseTimer = null;
+    if (room.phase !== 'playing') return;
+    room.moving = false;
+    broadcast(room);
+    scheduleAI(room);
+  }, killed ? 2600 : 1200);
+}
+
+function endGame(room) {
+  clearInterval(room.physTimer); room.physTimer = null;
+  clearTimeout(room.aiTimer); room.aiTimer = null;
+  clearTimeout(room.pauseTimer); room.pauseTimer = null;
+  room.moving = false;
+  room.phase = 'ended';
+  broadcast(room);
+}
+
+// ===== AI (서버에서 실행) =====
+function scheduleAI(room) {
+  clearTimeout(room.aiTimer); room.aiTimer = null;
+  if (room.phase !== 'playing' || room.moving) return;
+  const cur = room.players[room.turn];
+  if (!cur || !cur.ai) return;
+  room.aiTimer = setTimeout(() => aiShoot(room), rand(AI_MIN, AI_MAX));
+}
+
+function aiShoot(room) {
+  room.aiTimer = null;
+  if (room.phase !== 'playing' || room.moving) return;
+  const owner = room.turn;
+  const shooter = room.pieces[owner];
+  if (!room.players[owner] || !room.players[owner].ai || !shooter.alive) return;
+  const foes = room.pieces.filter(p => p.owner !== owner && p.alive);
+  if (!foes.length) return;
+  const sorted = [...foes].sort((a, b) => dist(b, BOARD_CX, BOARD_CY) - dist(a, BOARD_CX, BOARD_CY));
+  const target = pick(sorted.slice(0, Math.min(3, sorted.length)));
+  const ang = Math.atan2(target.y - shooter.y, target.x - shooter.x) + rand(-0.12, 0.12);
+  const power = MAX_POWER * rand(0.5, 1);
+  startShot(room, shooter, Math.cos(ang) * power, Math.sin(ang) * power, false);
+}
+
+// ===== 방장 권한 / 나가기 =====
+function roomOf(socket) { return socket.data.code ? rooms.get(socket.data.code) : null; }
+function myPlayer(room, socket) { return room ? room.players.find(p => p.sid === socket.id) || null : null; }
+function adminRoom(socket) {
+  const room = roomOf(socket);
+  const me = myPlayer(room, socket);
+  return (room && me && me.token === room.hostToken) ? room : null;
+}
+
+function handleLeave(socket) {
+  const room = roomOf(socket);
+  const code = socket.data.code;
+  socket.data.code = null;
+  if (!room) return;
+  socket.leave(code);
+  const p = myPlayer(room, socket);
+  if (!p) return;
+  if (room.phase === 'lobby') {
+    room.players = room.players.filter(x => x !== p);
+  } else {
+    // 게임 중 나가면 AI가 대신 플레이 (같은 기기로 다시 들어오면 복귀)
+    p.sid = null; p.ai = true;
+  }
+  ensureHost(room);
+  if (!room.players.some(x => x.sid)) { destroyRoom(room); return; }
+  broadcast(room);
+  scheduleAI(room);
+}
+
+// ===== 소켓 =====
+io.on('connection', (socket) => {
+
+  socket.on('create', ({ name, solo } = {}, ack) => {
+    handleLeave(socket);
+    const room = createRoom();
+    const host = addPlayer(room, { name: clean(name), sid: socket.id });
+    room.hostToken = host.token;
+    if (solo) addPlayer(room, { name: 'AI 1', ai: true });
+    socket.join(room.code);
+    socket.data.code = room.code;
+    reply(ack, { ok: true, code: room.code, token: host.token });
+    broadcast(room);
+  });
+
+  socket.on('join', ({ code, name } = {}, ack) => {
+    const room = rooms.get(String(code || '').toUpperCase().trim());
+    if (!room) return reply(ack, { ok: false, error: '방을 찾을 수 없습니다.' });
+    if (room.phase !== 'lobby') return reply(ack, { ok: false, error: '이미 게임이 시작된 방입니다.' });
+    if (room.players.length >= MAX_P) return reply(ack, { ok: false, error: '방이 가득 찼습니다 (최대 25명).' });
+    handleLeave(socket);
+    const p = addPlayer(room, { name: clean(name), sid: socket.id });
+    socket.join(room.code);
+    socket.data.code = room.code;
+    reply(ack, { ok: true, code: room.code, token: p.token });
+    broadcast(room);
+  });
+
+  // 새로고침/재접속 시 같은 자리로 복귀
+  socket.on('resume', ({ code, token } = {}, ack) => {
+    const room = rooms.get(String(code || '').toUpperCase());
+    if (!room) return reply(ack, { ok: false });
+    const p = room.players.find(x => x.token === token);
+    if (!p) return reply(ack, { ok: false });
+    p.sid = socket.id;
+    p.ai = false;
+    socket.join(room.code);
+    socket.data.code = room.code;
+    ensureHost(room);
+    reply(ack, { ok: true, code: room.code, token });
+    broadcast(room);
+    scheduleAI(room);
+  });
+
+  socket.on('leave', (_, ack) => { handleLeave(socket); reply(ack, { ok: true }); });
+
+  socket.on('setTrait', ({ t } = {}) => {
+    const room = roomOf(socket);
+    if (!room || room.phase !== 'lobby' || !TRAITS[t]) return;
+    const p = myPlayer(room, socket);
+    if (!p) return;
+    p.tr = t;
+    p.sel = t;
+    broadcast(room);
+  });
+
+  socket.on('addAI', (_, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'lobby' || room.players.length >= MAX_P) return reply(ack, { ok: false });
+    const k = room.players.filter(p => p.ai).length + 1;
+    addPlayer(room, { name: `AI ${k}`, ai: true });
+    broadcast(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('removeAI', ({ index } = {}, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'lobby') return reply(ack, { ok: false });
+    const p = room.players[index];
+    if (!p || !p.ai) return reply(ack, { ok: false });
+    room.players = room.players.filter(x => x !== p);
+    broadcast(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('start', (_, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'lobby' || room.players.length < MIN_P) return reply(ack, { ok: false });
+    startGame(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('shoot', (d = {}) => {
+    const room = roomOf(socket);
+    if (!room || room.phase !== 'playing' || room.moving) return;
+    const idx = room.players.findIndex(p => p.sid === socket.id);
+    if (idx < 0 || idx !== room.turn) return;
+    const pc = room.pieces[d.i];
+    if (!pc || pc.owner !== idx || !pc.alive) return;
+    const dx = Number(d.dx), dy = Number(d.dy);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (d.sk === 'snipe') {
+      const pl = room.players[idx];
+      if (tOf(pl.tr).ab !== 'sniper' || pl.cd > 0) return;
+      pl.cd = SKILL_CD;
+      startBullet(room, pc, dx, dy);
+    } else {
+      startShot(room, pc, dx, dy, false);
+    }
+  });
+
+  socket.on('jump', () => {
+    const room = roomOf(socket);
+    if (!room || room.phase !== 'playing') return;
+    const idx = room.players.findIndex(p => p.sid === socket.id);
+    if (idx < 0 || idx === room.turn) return;   // 내 차례가 아닐 때만 점프
+    const pl = room.players[idx];
+    if (tOf(pl.tr).ab !== 'jump' || pl.cd > 0 || pl.jr) return;
+    pl.cd = SKILL_CD;
+    if (room.physTimer) {
+      // 지금 공격이 날아오는 중이면 바로 공중으로
+      room.pieces.forEach(q => { if (q.owner === idx) q.airborne = true; });
+    } else {
+      // 다음 공격을 대비해 준비
+      pl.jr = true;
+    }
+    broadcast(room);
+  });
+
+  socket.on('endGame', (_, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'playing') return reply(ack, { ok: false });
+    endGame(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('restart', (_, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'ended') return reply(ack, { ok: false });
+    startGame(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('backToLobby', (_, ack) => {
+    const room = adminRoom(socket);
+    if (!room || room.phase !== 'ended') return reply(ack, { ok: false });
+    room.phase = 'lobby';
+    room.pieces = [];
+    room.players.forEach(p => { p.s = 0; p.out = 0; p.cd = 0; p.jr = false; p.tr = p.sel || p.tr; });
+    broadcast(room);
+    reply(ack, { ok: true });
+  });
+
+  socket.on('disconnect', () => { handleLeave(socket); });
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`알까기 온라인 서버 실행 중: 포트 ${PORT}`);
+});

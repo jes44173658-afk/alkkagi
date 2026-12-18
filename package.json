@@ -1,0 +1,16 @@
+{
+  "name": "alkkagi-online",
+  "version": "2.0.0",
+  "description": "알까기 온라인",
+  "main": "server.txt",
+  "scripts": {
+    "start": "node server.txt"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}
